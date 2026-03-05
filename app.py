@@ -76,10 +76,7 @@ def compute_fewshot_embeddings():
 
 def select_dynamic_examples(query: str, fewshot_embeddings, n=2):
     """Selects the most relevant few-shot examples using embedding cosine similarity."""
-    query_embedding = get_embedding(query)
-
-    similarities = cosine_similarity([query_embedding], fewshot_embeddings)[0]
-    top_indices = np.argsort(similarities)[::-1][:n]
+    # TODO: Find top_indices of few-shot examples for query
 
     selected = [FEW_SHOT_EXAMPLES[i] for i in top_indices]
 

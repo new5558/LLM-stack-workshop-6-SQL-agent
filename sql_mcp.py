@@ -59,15 +59,16 @@ def build_table_descriptions():
 
     for table in df["table_name"].unique():
         cols = df[df["table_name"] == table]
-        col_desc = ", ".join(
-            [f"{row['column_name']} ({row['data_type']})" for _, row in cols.iterrows()]
-        )
-        desc = f"Table: {table}\n"
-        desc += f"Columns: {col_desc}\n"
+        
+        # TODO: Edit this into "desc" variable
+        for _, row in cols.iterrows():
+            print(row['column_name']) 
+            print(row['data_type'])
+        print(table)
 
         try:
             with engine.connect() as conn:
-                sample_df = pd.read_sql(text(f"SELECT * FROM {table} LIMIT 3"), conn)
+                sample_df = pd.read_sql("....", conn) # TODO: Select top 3 rows from table
                 sample_json = sample_df.to_json(orient="records")
                 desc += f"Sample Rows: {sample_json}\n"
         except:
@@ -99,10 +100,7 @@ def search_tables(question: str, top_k: int = 3) -> str:
     Returns the schema (columns, types, sample rows) for the most relevant tables.
     Use this tool FIRST before writing any SQL query to understand the database schema.
     """
-    question_embedding = get_embedding(question)
-
-    similarities = cosine_similarity([question_embedding], schema_embeddings)[0]
-    top_indices = np.argsort(similarities)[::-1][:top_k]
+    # TODO: Find top_indices of sql tables for question
 
     retrieved_schemas = []
     for idx in top_indices:
