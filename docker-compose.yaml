@@ -1,0 +1,33 @@
+version: '3.7'
+services:
+  postgresql:
+    image: postgres
+    container_name: postgresql
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_DB: mock_shop
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: 1234
+    volumes:
+      - pgdata:/var/lib/postgresql
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql
+
+  sql-agent:
+    build: .
+    container_name: sql-agent
+    ports:
+      - "8501:8501"
+    environment:
+      - POSTGRES_DB=mock_shop
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=1234
+      - POSTGRES_HOST=postgresql
+      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY}
+    depends_on:
+      - postgresql
+    volumes:
+      - .:/app
+
+volumes:
+  pgdata:

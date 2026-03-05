@@ -1,0 +1,18 @@
+[project]
+name = "llm-stack-workshop-6-sql-agent"
+version = "0.1.0"
+description = "A SQL agent workshop project"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "streamlit",
+    "sqlalchemy",
+    "psycopg2-binary",
+    "openai",
+    "python-dotenv",
+    "pandas",
+]
+
+
+[tool.uv]
+managed = true
