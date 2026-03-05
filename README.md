@@ -12,10 +12,12 @@ This workshop demonstrates a simple SQL query agent that converts natural langua
 
 2. **Start the services**:
    ```bash
-   docker compose up -d
+   docker compose up -d --build
    ```
+3. **Test the MCP Server**:
+   Use MCP Inspector to check [http://localhost:8000](http://localhost:8000).
 
-3. **Access the Agent**:
+4. **Access the Agent**:
    Open your browser and go to [http://localhost:8501](http://localhost:8501).
 
 ## Services

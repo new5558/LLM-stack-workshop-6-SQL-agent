@@ -11,6 +11,11 @@ dependencies = [
     "openai",
     "python-dotenv",
     "pandas",
+    "numpy",
+    "scikit-learn",
+    "fastmcp",
+    "mcp",
+    "uvicorn",
 ]
 
 

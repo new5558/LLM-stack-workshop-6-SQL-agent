@@ -1,33 +1,27 @@
 import streamlit as st
 import os
 import json
-import pandas as pd
-from sqlalchemy import create_engine, text
+import asyncio
+import numpy as np
 from openai import OpenAI
+from sklearn.metrics.pairwise import cosine_similarity
 from dotenv import load_dotenv
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
 
 # Load environment variables
 load_dotenv()
 
-# Database configuration
-DB_USER = os.getenv("POSTGRES_USER", "postgres")
-DB_PASSWORD = os.getenv("POSTGRES_PASSWORD", "1234")
-DB_HOST = os.getenv("POSTGRES_HOST", "postgresql")
-DB_PORT = os.getenv("POSTGRES_PORT", "5432")
-DB_NAME = os.getenv("POSTGRES_DB", "chinook")
-
-# Database connection
-DATABASE_URL = f"postgresql://{DB_USER}:{DB_PASSWORD}@{DB_HOST}:{DB_PORT}/{DB_NAME}"
-engine = create_engine(DATABASE_URL)
+# --- Configuration & Constants ---
+MODEL_NAME = os.getenv("MODEL_NAME", "z-ai/glm-4.5-air:free")
+EMBED_MODEL = "nvidia/llama-nemotron-embed-vl-1b-v2:free"
+MCP_SERVER_URL = os.getenv("MCP_SERVER_URL", "http://mcp-sql-server:8000/mcp")
 
 # OpenAI Client (OpenRouter)
 client = OpenAI(
     base_url="https://openrouter.ai/api/v1",
     api_key=os.getenv("OPENROUTER_API_KEY"),
 )
-
-# --- Configuration & Constants ---
-MODEL_NAME = os.getenv("MODEL_NAME", "openai/gpt-4o-mini")
 
 # Few-shot examples for dynamic selection
 FEW_SHOT_EXAMPLES = [
@@ -61,104 +55,141 @@ FEW_SHOT_EXAMPLES = [
     },
 ]
 
-# --- Database Tools ---
+
+# ==========================================
+# Embedding-based Few-Shot Example Selection
+# ==========================================
+def get_embedding(text_input):
+    """Get embedding vector from OpenRouter embedding model."""
+    response = client.embeddings.create(
+        model=EMBED_MODEL,
+        input=text_input,
+        encoding_format="float",
+    )
+    return response.data[0].embedding
 
 
-def execute_sql(query: str):
-    """
-    Execute a PostgreSQL query and return the results.
-    Returns results as a JSON string for the LLM to process.
-    """
-    try:
-        # Security: Basic check to avoid destructive commands (though the user is local, it's good practice)
-        forbidden = ["DROP", "DELETE", "UPDATE", "INSERT", "ALTER", "TRUNCATE"]
-        if any(cmd in query.upper() for cmd in forbidden):
-            return "Error: Only SELECT queries are allowed for security reasons."
-
-        with engine.connect() as conn:
-            result = pd.read_sql(text(query), conn)
-            if result.empty:
-                return "Query executed successfully, but returned no rows."
-            # Return as JSON string for the LLM
-            return result.to_json(orient="records", date_format="iso")
-    except Exception as e:
-        return f"Error executing SQL: {str(e)}"
+def compute_fewshot_embeddings():
+    """Precompute embeddings for all few-shot example questions."""
+    return [get_embedding(ex["question"]) for ex in FEW_SHOT_EXAMPLES]
 
 
-# Tool definition for OpenAI API
-tools = [
-    {
-        "type": "function",
-        "function": {
-            "name": "execute_sql",
-            "description": "Execute a PostgreSQL SELECT query against the e-commerce database. Use this tool any time you need to fetch data from the database.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "query": {
-                        "type": "string",
-                        "description": "The raw SQL query to execute. Must be a valid PostgreSQL SELECT statement.",
-                    },
-                },
-                "required": ["query"],
-            },
-        },
-    }
-]
+def select_dynamic_examples(query: str, fewshot_embeddings, n=2):
+    """Selects the most relevant few-shot examples using embedding cosine similarity."""
+    query_embedding = get_embedding(query)
 
-# --- Context & Prompt Logic ---
+    similarities = cosine_similarity([query_embedding], fewshot_embeddings)[0]
+    top_indices = np.argsort(similarities)[::-1][:n]
 
-
-def get_table_context():
-    """Retrieves schema info and sample data for all tables."""
-    schema_query = """
-    SELECT table_name, column_name, data_type
-    FROM information_schema.columns
-    WHERE table_schema = 'public'
-    ORDER BY table_name, ordinal_position;
-    """
-    with engine.connect() as conn:
-        df = pd.read_sql(text(schema_query), conn)
-
-    context = "### DATABASE SCHEMA AND SAMPLE DATA\n\n"
-    for table in df["table_name"].unique():
-        cols = df[df["table_name"] == table]
-        col_desc = ", ".join(
-            [f"{row['column_name']} ({row['data_type']})" for _, row in cols.iterrows()]
-        )
-        context += f"**Table: `{table}`**\n"
-        context += f"- Columns: {col_desc}\n"
-
-        # Add sample data for "Table's Context" requirement
-        try:
-            with engine.connect() as conn:
-                sample_df = pd.read_sql(text(f"SELECT * FROM {table} LIMIT 3"), conn)
-                sample_json = sample_df.to_json(orient="records")
-                context += f"- Sample Rows: {sample_json}\n"
-        except:
-            context += "- Sample Rows: (Unable to fetch sample data)\n"
-        context += "\n"
-    return context
-
-
-def select_dynamic_examples(query: str, n=2):
-    """Selects the most relevant few-shot examples based on keyword overlap."""
-    query_tokens = set(query.lower().split())
-    example_scores = []
-
-    for ex in FEW_SHOT_EXAMPLES:
-        ex_tokens = set(ex["question"].lower().split())
-        score = len(query_tokens.intersection(ex_tokens))
-        example_scores.append((score, ex))
-
-    # Sort by overlap score descending
-    example_scores.sort(key=lambda x: x[0], reverse=True)
-    selected = [s[1] for s in example_scores[:n]]
+    selected = [FEW_SHOT_EXAMPLES[i] for i in top_indices]
 
     examples_text = "### RELEVANT EXAMPLES\n\n"
     for ex in selected:
         examples_text += f"- Question: {ex['question']}\n  SQL: `{ex['sql']}`\n"
     return examples_text
+
+
+# ==========================================
+# MCP Agent Loop
+# ==========================================
+async def run_agent(user_query: str, system_prompt: str, status_container, messages_container):
+    """
+    Connects to the MCP SQL server, fetches tools, and runs an autonomous agent loop.
+    """
+    try:
+        async with streamable_http_client(MCP_SERVER_URL) as (read, write, _):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+
+                # Fetch tools from the MCP server and convert to OpenAI format
+                mcp_tools_response = await session.list_tools()
+                openai_tools = []
+
+                for tool in mcp_tools_response.tools:
+                    openai_tools.append({
+                        "type": "function",
+                        "function": {
+                            "name": tool.name,
+                            "description": tool.description,
+                            "parameters": tool.inputSchema,
+                        },
+                    })
+
+                status_container.write(f"🔌 Connected to MCP. Loaded {len(openai_tools)} tools.")
+
+                messages = [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_query},
+                ]
+
+                # Agent loop
+                max_iterations = 10
+                for step in range(max_iterations):
+                    status_container.write(f"🧠 Agent Thinking (Step {step + 1}/{max_iterations})...")
+
+                    response = client.chat.completions.create(
+                        model=MODEL_NAME,
+                        messages=messages,
+                        tools=openai_tools if openai_tools else None,
+                        tool_choice="auto",
+                    )
+
+                    response_message = response.choices[0].message
+                    messages.append(response_message)
+
+                    # If no tool calls, this is the final answer
+                    if not response_message.tool_calls:
+                        status_container.update(label="Analysis complete!", state="complete", expanded=False)
+                        messages_container.markdown(response_message.content)
+                        return response_message.content
+
+                    # Process tool calls via MCP
+                    for tool_call in response_message.tool_calls:
+                        tool_name = tool_call.function.name
+                        tool_args = json.loads(tool_call.function.arguments)
+
+                        if tool_name == "search_tables":
+                            search_query = tool_args.get("question", "")
+                            status_container.write(f"🔍 Searching for relevant tables...")
+                            status_container.code(search_query, language="text")
+                        elif tool_name == "execute_sql":
+                            query = tool_args.get("query", "")
+                            status_container.write(f"🔍 Executing SQL query...")
+                            status_container.code(query, language="sql")
+                        else:
+                            status_container.write(f"🛠️ Calling tool: `{tool_name}`")
+
+                        # Execute the tool via MCP
+                        result = await session.call_tool(tool_name, arguments=tool_args)
+
+                        # Extract result text
+                        tool_result_text = "\n".join(
+                            [c.text for c in (result.content or []) if c.type == "text"]
+                        )
+
+                        if tool_name == "search_tables":
+                            status_container.write("📋 Found relevant tables.")
+                        elif tool_name == "execute_sql":
+                            status_container.write("✅ Query executed. Analyzing results...")
+
+                        # Append result back to conversation
+                        messages.append({
+                            "role": "tool",
+                            "tool_call_id": tool_call.id,
+                            "content": tool_result_text,
+                        })
+
+                # If we exhaust the loop
+                fallback = "I was unable to complete the analysis within the allowed steps. Please try a simpler question."
+                status_container.update(label="⚠️ Reached maximum step limit.", state="error", expanded=False)
+                messages_container.markdown(fallback)
+                return fallback
+
+    except Exception as e:
+        import traceback
+        status_container.update(label="❌ Error running agent", state="error", expanded=False)
+        messages_container.error(f"Error: {e}\n\n{traceback.format_exc()}")
+        return f"Error: {e}"
 
 
 # --- Streamlit UI ---
@@ -168,9 +199,9 @@ st.title("🕵️ AI SQL Analyst")
 st.markdown(
     """
 This agent can browse your database, execute queries, and answer complex questions using:
-- **Tool Calling**: It chooses when and what to query.
-- **Dynamic Few-Shot**: It learns from relevant examples.
-- **Table Context**: It understands schema and data patterns via sample rows.
+- **MCP Protocol**: Tools are served via a separate MCP server.
+- **Vector Search**: It finds relevant tables using semantic similarity.
+- **Dynamic Few-Shot**: It selects examples via embedding similarity.
 """
 )
 
@@ -178,16 +209,16 @@ This agent can browse your database, execute queries, and answer complex questio
 with st.sidebar:
     st.header("Settings")
     st.info(f"Using Model: `{MODEL_NAME}`")
+    st.info(f"MCP Server: `{MCP_SERVER_URL}`")
 
-    if st.button("Refresh Schema Context"):
-        st.session_state.schema_context = get_table_context()
-        st.success("Schema updated!")
+    # Initialize few-shot embeddings on first load
+    if "fewshot_embeddings" not in st.session_state:
+        with st.spinner("Computing few-shot embeddings..."):
+            st.session_state.fewshot_embeddings = compute_fewshot_embeddings()
 
-    if "schema_context" not in st.session_state:
-        st.session_state.schema_context = get_table_context()
-
-    with st.expander("View Database Context"):
-        st.markdown(st.session_state.schema_context)
+    if st.button("Refresh Few-Shot Embeddings"):
+        st.session_state.fewshot_embeddings = compute_fewshot_embeddings()
+        st.success("Few-shot embeddings updated!")
 
 # Chat Interface
 if "messages" not in st.session_state:
@@ -200,22 +231,25 @@ for message in st.session_state.messages:
 
 # User Input
 if prompt := st.chat_input("Ask a question about your data..."):
-    # Clear previous assistant messages for a fresh run (optional, but good for single-task agents)
     st.session_state.messages.append({"role": "user", "content": prompt})
     with st.chat_message("user"):
         st.markdown(prompt)
 
-    # Prepare Contexts
-    dynamic_examples = select_dynamic_examples(prompt)
+    # Prepare Contexts — embedding-based few-shot selection
+    dynamic_examples = select_dynamic_examples(prompt, st.session_state.fewshot_embeddings)
 
-    # Strict Global System Prompt
+    # System prompt — NO inline schema. The LLM must call search_tables first.
     system_prompt = f"""
 You are a professional SQL Data Analyst for a PostgreSQL database. 
 Your goal is to answer user questions accurately by generating and executing SQL queries.
 
-{st.session_state.schema_context}
-
 {dynamic_examples}
+
+WORKFLOW:
+1. FIRST call `search_tables` with the user's question to discover relevant table schemas.
+2. THEN use the returned schema information to write a correct SQL query.
+3. Call `execute_sql` to run the query.
+4. Summarize the results for the user.
 
 BUSINESS LOGIC & SAFETY RULES:
 1. **PostgreSQL Syntax**: ALWAYS use PostgreSQL-compliant SQL.
@@ -225,69 +259,25 @@ BUSINESS LOGIC & SAFETY RULES:
 5. **Session Mapping**: To connect users and purchases/orders, always join through the `user_sessions` mapping table (instead of direct joins if applicable).
 
 STRICT OPERATING RULES:
-1. ALWAYS use the `execute_sql` tool to get data. Never make up results.
-2. ONLY use SELECT statements. 
-3. If the user asks for something not possible given the schema, explain why.
-4. When you receive data from the tool, provide a clear, user-friendly summary of the findings.
-5. If you need to join tables, follow the Session Mapping rules above.
-6. If the query returns 'no rows', let the user know explicitly.
-7. Don't show raw JSON results to the user; format them nicely in your final response.
+1. ALWAYS call `search_tables` FIRST to understand the schema before writing SQL.
+2. ALWAYS use the `execute_sql` tool to get data. Never make up results.
+3. ONLY use SELECT statements. 
+4. If the user asks for something not possible given the schema, explain why.
+5. When you receive data from the tool, provide a clear, user-friendly summary of the findings.
+6. If you need to join tables, follow the Session Mapping rules above.
+7. If the query returns 'no rows', let the user know explicitly.
+8. Don't show raw JSON results to the user; format them nicely in your final response.
 
 Think step-by-step about what data you need to answer the question.
 """
 
-    messages = [
-        {"role": "system", "content": system_prompt},
-        {"role": "user", "content": prompt},
-    ]
-
-    # Agent Loop
+    # Run the async MCP agent loop
     with st.chat_message("assistant"):
         status = st.status("Solving your question...", expanded=True)
+        result_container = st.container()
 
-        # Initial AI Call
-        response = client.chat.completions.create(
-            model=MODEL_NAME, messages=messages, tools=tools, tool_choice="auto"
-        )
+        final_content = asyncio.run(run_agent(prompt, system_prompt, status, result_container))
 
-        response_message = response.choices[0].message
-        messages.append(response_message)
-
-        # Process tool calls
-        if response_message.tool_calls:
-            for tool_call in response_message.tool_calls:
-                function_name = tool_call.function.name
-                function_args = json.loads(tool_call.function.arguments)
-
-                status.write(f"🔍 Determining query for `{function_name}`...")
-                query = function_args.get("query")
-                status.code(query, language="sql")
-
-                # Execute tool
-                tool_result = execute_sql(query)
-
-                # Update status
-                status.write("✅ Query executed. Analyzing results...")
-
-                messages.append(
-                    {
-                        "tool_call_id": tool_call.id,
-                        "role": "tool",
-                        "name": function_name,
-                        "content": tool_result,
-                    }
-                )
-
-            # Get final summary from AI
-            final_response = client.chat.completions.create(
-                model=MODEL_NAME, messages=messages
-            )
-            final_content = final_response.choices[0].message.content
-        else:
-            final_content = response_message.content
-
-        status.update(label="Analysis complete!", state="complete", expanded=False)
-        st.markdown(final_content)
         st.session_state.messages.append(
             {"role": "assistant", "content": final_content}
         )

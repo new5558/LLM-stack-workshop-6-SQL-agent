@@ -1,4 +1,3 @@
-version: '3.7'
 services:
   postgresql:
     image: postgres
@@ -13,11 +12,11 @@ services:
       - pgdata:/var/lib/postgresql
       - ./init.sql:/docker-entrypoint-initdb.d/init.sql
 
-  sql-agent:
+  mcp-sql-server:
     build: .
-    container_name: sql-agent
+    container_name: mcp-sql-server
     ports:
-      - "8501:8501"
+      - "8000:8000"
     environment:
       - POSTGRES_DB=mock_shop
       - POSTGRES_USER=postgres
@@ -26,6 +25,20 @@ services:
       - OPENROUTER_API_KEY=${OPENROUTER_API_KEY}
     depends_on:
       - postgresql
+    volumes:
+      - .:/app
+    command: ["uvicorn", "sql_mcp:app", "--host", "0.0.0.0", "--port", "8000"]
+
+  sql-agent:
+    build: .
+    container_name: sql-agent
+    ports:
+      - "8501:8501"
+    environment:
+      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY}
+      - MCP_SERVER_URL=http://mcp-sql-server:8000/mcp
+    depends_on:
+      - mcp-sql-server
     volumes:
       - .:/app
 
